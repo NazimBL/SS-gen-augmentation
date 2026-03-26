@@ -569,301 +569,443 @@ def train(X_L, Y_L, X_U, alphas_bar):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# HELPERS — Feature extraction & MMD
+# ═════════════════════════════════════════════════════════════════════════════
+
+FEAT_COLS = ["feat_940", "feat_610", "feat_705", "feat_diff_940_810"]
+
+# Pool U within-window std from Step 0: [ch610, ch705, ch810, ch940]
+_U_WW_STD = np.array([119.2, 1.89, 19.6, 6.7])
+
+# Augmentation noise std for 4 engineered features [feat_940, feat_610,
+# feat_705, feat_diff_940_810], scaled to std of the sample mean over W steps.
+_SIGMA_AUG = np.array([
+    _U_WW_STD[3],
+    _U_WW_STD[0],
+    _U_WW_STD[1],
+    np.sqrt(_U_WW_STD[3]**2 + _U_WW_STD[2]**2),
+]) / np.sqrt(W)
+
+
+def extract_features(window_raw):
+    """
+    Extract 4 engineered features from a raw NIR window.
+    window_raw : (W, 4) — columns [ch610, ch705, ch810, ch940]
+    Returns    : (4,) float64 [feat_940, feat_610, feat_705, feat_diff_940_810]
+    """
+    ch610 = window_raw[:, 0]
+    ch705 = window_raw[:, 1]
+    ch810 = window_raw[:, 2]
+    ch940 = window_raw[:, 3]
+    return np.array([ch940.mean(), ch610.mean(), ch705.mean(),
+                     (ch940 - ch810).mean()], dtype=np.float64)
+
+
+def _rbf_mmd2(X, Y, gamma):
+    """Unbiased MMD² with RBF kernel."""
+    n, m = len(X), len(Y)
+    X = X.astype(np.float64);  Y = Y.astype(np.float64)
+    xx = np.dot(X, X.T);  yy = np.dot(Y, Y.T);  xy = np.dot(X, Y.T)
+    sx = np.diag(xx);  sy = np.diag(yy)
+    K_XX = np.exp(-gamma * np.maximum(sx[:, None] + sx[None, :] - 2*xx, 0))
+    K_YY = np.exp(-gamma * np.maximum(sy[:, None] + sy[None, :] - 2*yy, 0))
+    K_XY = np.exp(-gamma * np.maximum(sx[:, None] + sy[None, :] - 2*xy, 0))
+    np.fill_diagonal(K_XX, 0.0);  np.fill_diagonal(K_YY, 0.0)
+    return float(K_XX.sum()/(n*(n-1)) + K_YY.sum()/(m*(m-1)) - 2.0*K_XY.mean())
+
+
+def _median_gamma(X, Y):
+    rng_g    = np.random.default_rng(0)
+    combined = np.vstack([X, Y]).astype(np.float64)
+    if len(combined) > 1000:
+        combined = combined[rng_g.choice(len(combined), 1000, replace=False)]
+    norms = np.sum(combined**2, axis=1)
+    sq    = np.maximum(norms[:, None] + norms[None, :] - 2*np.dot(combined, combined.T), 0)
+    med   = np.median(sq[np.triu_indices(len(combined), k=1)])
+    return 1.0 / (2.0 * med) if med > 1e-10 else 1.0
+
+
+def _load_gamma_from_step0():
+    p = os.path.join(OUTPUT_DIR, "step0c_mmd.txt")
+    if not os.path.isfile(p):
+        return None
+    with open(p) as f:
+        for line in f:
+            if "gamma" in line.lower():
+                parts = line.replace(":", " ").replace("=", " ").split()
+                for i, tok in enumerate(parts):
+                    if tok.lower() == "gamma" and i + 1 < len(parts):
+                        try:
+                            return float(parts[i + 1])
+                        except ValueError:
+                            pass
+    return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # PART 5 — DDIM SAMPLING + SYNTHETIC GENERATION
 # ═════════════════════════════════════════════════════════════════════════════
 
 @torch.no_grad()
-def ddim_sample(model, x_start, t_start, class_token, alphas_bar,
-                n_steps=DDIM_STEPS, guidance_w=GUIDANCE_W):
+def ddim_sample(model, x_noised, t_start, class_token, alphas_bar,
+                n_steps=DDIM_STEPS, guidance_w=GUIDANCE_W, device=DEVICE):
     """
     Deterministic DDIM reverse process (eta=0) with classifier-free guidance.
 
-    x_start    : (4, 80) torch tensor, already noised to t_start
-    class_token: int  0=Stable, 1=Changing, 2=null
-    Returns    : (4, 80) numpy float32 — generated clean window
+    x_noised    : (1, 4, 80) torch tensor, already noised to t_start
+    class_token : int  0=Stable, 1=Changing
+    Returns     : (1, 4, 80) torch tensor in normalized space
     """
     model.eval()
-    x   = x_start.unsqueeze(0).float().to(DEVICE)   # (1, 4, 80)
-    null = torch.tensor([2],          dtype=torch.long, device=DEVICE)
-    c    = torch.tensor([class_token], dtype=torch.long, device=DEVICE)
+    x    = x_noised.float().to(device)                           # (1, 4, 80)
+    null = torch.tensor([2],           dtype=torch.long, device=device)
+    c    = torch.tensor([class_token], dtype=torch.long, device=device)
 
-    t_seq = np.linspace(t_start, 0, n_steps + 1).astype(int)
+    # Decreasing schedule: t_start → 1 inclusive (n_steps points)
+    timesteps = np.linspace(t_start, 1, n_steps, dtype=int)
 
-    for i in range(len(t_seq) - 1):
-        t_cur  = int(t_seq[i])
-        t_prev = int(t_seq[i + 1])
-        if t_cur == 0:
-            break
+    for i in range(len(timesteps) - 1):
+        t_curr = int(timesteps[i])
+        t_prev = int(timesteps[i + 1])
+        t_in   = torch.tensor([t_curr], dtype=torch.long, device=device)
 
-        t_in = torch.tensor([t_cur], dtype=torch.long, device=DEVICE)
+        eps_uncond = model(x, t_in, null)
+        eps_cond   = model(x, t_in, c)
+        eps_guided = eps_uncond + guidance_w * (eps_cond - eps_uncond)
 
-        # Classifier-free guidance
-        eps_u = model(x, t_in, null)
-        eps_c = model(x, t_in, c)
-        eps   = eps_u + guidance_w * (eps_c - eps_u)
+        a_curr  = float(alphas_bar[t_curr])
+        a_prev  = float(alphas_bar[t_prev])
+        x0_pred = (x - math.sqrt(1.0 - a_curr) * eps_guided) / math.sqrt(a_curr)
+        x       = math.sqrt(a_prev) * x0_pred + math.sqrt(1.0 - a_prev) * eps_guided
 
-        # DDIM update
-        a_t    = float(alphas_bar[t_cur])
-        a_prev = float(alphas_bar[max(t_prev, 0)])
-        x0_hat = (x - math.sqrt(1.0 - a_t) * eps) / math.sqrt(a_t)
-        x      = math.sqrt(a_prev) * x0_hat + math.sqrt(1.0 - a_prev) * eps
-
-    return x.squeeze(0).cpu().numpy()   # (4, 80) float32
+    return x   # (1, 4, 80) normalized
 
 
-def generate_synthetic(model, X_U_norm, alphas_bar, mu, sigma,
-                       guidance_w=GUIDANCE_W):
+def generate_synthetic(model, X_U, alphas_bar, mu, sigma):
     """
-    For each Pool U window (normalized), generate one synthetic sample per
-    class (0 and 1). Outputs are denormalized before computing features and
-    preservation scores so that all values are in original signal units.
+    For each Pool U window (raw units), normalize → noise → DDIM denoise for
+    class 0 and 1 → denormalize → extract 4 engineered features.
 
-    Returns a DataFrame with columns:
-        ch610_mean, ch705_mean, ch810_mean, ch940_mean,
-        class_label, preservation_score
+    Returns
+    -------
+    syn_df          : DataFrame  (FEAT_COLS + class_label, guidance_w, source_window_idx)
+    syn_windows_raw : (N_syn, W, 4) float32  raw denormalized windows
     """
-    print(f"\n  Generating synthetic samples (guidance_w={guidance_w}) …")
-    records    = []
-    flagged    = 0
-    rng_gen    = np.random.default_rng(7)
+    print(f"\n  Generating synthetic samples (guidance_w={GUIDANCE_W}) …")
+    rng_gen  = np.random.default_rng(42)
+    records  = []
+    win_list = []
 
-    for i, x_u_norm in enumerate(X_U_norm):
-        # x_u_norm: (80, 4) float32 — already normalized
-        a_start  = float(alphas_bar[T_U_MAX])
-        eps_init = rng_gen.standard_normal(x_u_norm.shape).astype(np.float32)
-        x_noised = (math.sqrt(a_start) * x_u_norm
-                    + math.sqrt(1.0 - a_start) * eps_init)   # (80, 4)
+    for i, x_u_raw in enumerate(X_U):
+        # 1. Normalize and reshape to (1, 4, W) for model
+        x_u_norm = ((x_u_raw - mu[None, :]) / sigma[None, :]).astype(np.float32)
+        x_u_t    = torch.tensor(x_u_norm.T[None])                 # (1, 4, W)
 
-        # (4, 80) tensor for model
-        x_t_torch = torch.tensor(x_noised.T, dtype=torch.float32)
+        # 2. Add noise to T_U_MAX
+        a_t      = float(alphas_bar[T_U_MAX])
+        eps_init = torch.tensor(
+            rng_gen.standard_normal(x_u_t.shape).astype(np.float32))
+        x_noised = math.sqrt(a_t) * x_u_t + math.sqrt(1.0 - a_t) * eps_init
 
-        # Denormalize the Pool U window → raw units for preservation reference
-        x_u_raw   = x_u_norm * sigma[None, :] + mu[None, :]  # (80, 4)
-        orig_feat  = x_u_raw.mean(axis=0)   # (4,) in raw signal units
-
+        # 3. Denoise for each class
         for c in [0, 1]:
-            x_gen_norm = ddim_sample(model, x_t_torch, T_U_MAX, c,
-                                     alphas_bar, guidance_w=guidance_w)  # (4,80)
-            # Denormalize: (4, 80) → (80, 4) → raw units
-            x_gen_T    = x_gen_norm.T                              # (80, 4)
-            x_gen_raw  = x_gen_T * sigma[None, :] + mu[None, :]   # (80, 4)
-            gen_feat   = x_gen_raw.mean(axis=0)                    # (4,) raw units
+            x_gen_t   = ddim_sample(model, x_noised, T_U_MAX, c, alphas_bar)
+            # (1, 4, W) → (W, 4) → raw units
+            x_gen_np  = x_gen_t.squeeze(0).cpu().numpy().T         # (W, 4)
+            x_gen_raw = (x_gen_np * sigma[None, :] + mu[None, :]).astype(np.float32)
 
-            norm_orig = np.linalg.norm(orig_feat) + 1e-8
-            pres      = float(np.linalg.norm(gen_feat - orig_feat) / norm_orig)
-
-            if pres >= PRESERVE_THRESH_SOFT:
-                flagged += 1
+            # 4. Extract engineered features
+            feat = extract_features(x_gen_raw)
 
             records.append({
-                "ch610_mean":        float(gen_feat[0]),
-                "ch705_mean":        float(gen_feat[1]),
-                "ch810_mean":        float(gen_feat[2]),
-                "ch940_mean":        float(gen_feat[3]),
+                FEAT_COLS[0]:        float(feat[0]),
+                FEAT_COLS[1]:        float(feat[1]),
+                FEAT_COLS[2]:        float(feat[2]),
+                FEAT_COLS[3]:        float(feat[3]),
                 "class_label":       c,
-                "preservation_score": pres,
+                "guidance_w":        GUIDANCE_W,
+                "source_window_idx": i,
             })
+            win_list.append(x_gen_raw)
 
-        if (i + 1) % 30 == 0 or (i + 1) == len(X_U):
+        if (i + 1) % 50 == 0 or (i + 1) == len(X_U):
             print(f"    {i + 1}/{len(X_U)} windows processed …")
 
-    syn_df = pd.DataFrame(records)
-    n_syn  = len(syn_df)
-    n_c0   = int((syn_df["class_label"] == 0).sum())
-    n_c1   = int((syn_df["class_label"] == 1).sum())
-    n_pass = int((syn_df["preservation_score"] < PRESERVE_THRESH_SOFT).sum())
+    syn_df          = pd.DataFrame(records)
+    syn_windows_raw = np.stack(win_list, axis=0)   # (N_syn, W, 4)
 
-    print(f"\n  Total synthetic samples generated : {n_syn}")
-    print(f"  Class 0 (Stable)                  : {n_c0}")
-    print(f"  Class 1 (Changing)                : {n_c1}")
-    print(f"  Passing preservation filter (<{PRESERVE_THRESH_SOFT}) : {n_pass}")
-    print(f"  Flagged (score ≥ {PRESERVE_THRESH_SOFT}, kept)        : {flagged}")
-
-    return syn_df
+    n_c0 = int((syn_df["class_label"] == 0).sum())
+    n_c1 = int((syn_df["class_label"] == 1).sum())
+    print(f"\n  Synthetic samples: {len(syn_df)}  (class 0: {n_c0}, class 1: {n_c1})")
+    return syn_df, syn_windows_raw
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# PART 6 — DOWNSTREAM EVALUATION (LOO logistic regression ablation)
+# PART 5b — MMD VALIDATION
 # ═════════════════════════════════════════════════════════════════════════════
 
-def _loo_eval(X_real, Y_real, X_aug=None, y_aug=None, label=""):
-    """LOO accuracy + sensitivity + specificity. Test always on X_real only."""
-    loo    = LeaveOneOut()
-    y_pred = np.zeros(len(X_real), dtype=int)
+def mmd_validation(X_L, X_U, syn_windows_raw):
+    """
+    Compute MMD²: Pool U vs Pool L (baseline), Synthetic vs Pool L,
+    Synthetic vs Pool U. Uses flat (N, W*4) channel-major representations.
+    """
+    print("\n" + "=" * 65)
+    print("PART 5b — MMD Validation")
+    print("=" * 65)
 
-    for train_idx, test_idx in loo.split(X_real):
-        Xtr, ytr = X_real[train_idx], Y_real[train_idx]
-        if X_aug is not None and len(X_aug) > 0:
-            Xtr = np.vstack([Xtr, X_aug])
-            ytr = np.concatenate([ytr, y_aug])
-        clf = LogisticRegression(max_iter=2000, random_state=42,
-                                 solver="lbfgs")
-        # Skip fold if only one class present
-        if len(np.unique(ytr)) < 2:
-            y_pred[test_idx] = ytr[0] if len(ytr) > 0 else 0
-            continue
-        clf.fit(Xtr, ytr)
-        y_pred[test_idx] = clf.predict(X_real[test_idx])
+    def flat(X):
+        return X.astype(np.float64).transpose(0, 2, 1).reshape(len(X), -1)
 
-    acc  = accuracy_score(Y_real, y_pred)
-    cm   = confusion_matrix(Y_real, y_pred, labels=[0, 1])
-    # Handle edge case of single-class ground truth
+    X_L_f   = flat(X_L)
+    X_U_f   = flat(X_U)
+    X_syn_f = flat(syn_windows_raw)
+
+    gamma = _load_gamma_from_step0()
+    if gamma is None:
+        print("  (step0c_mmd.txt not found — recomputing gamma from Pool L + Pool U)")
+        gamma = _median_gamma(X_L_f, X_U_f)
+    print(f"  gamma = {gamma:.6e}")
+
+    mmd_UL = _rbf_mmd2(X_U_f,   X_L_f, gamma)
+    mmd_SL = _rbf_mmd2(X_syn_f, X_L_f, gamma)
+    mmd_SU = _rbf_mmd2(X_syn_f, X_U_f, gamma)
+
+    ok_SL = mmd_SL < mmd_UL
+    ok_SU = mmd_SU > mmd_SL
+
+    w = 54   # inner box width
+    lines = [
+        "╔" + "═"*w + "╗",
+        "║" + "  MMD² VALIDATION — Generation Quality".center(w) + "║",
+        "╠" + "═"*w + "╣",
+        "║" + f"  MMD²(Pool U, Pool L)   — baseline domain gap  : {mmd_UL:.4f}".ljust(w) + "║",
+        "║" + f"  MMD²(Synthetic, Pool L) — target (want small) : {mmd_SL:.4f}".ljust(w) + "║",
+        "║" + f"  MMD²(Synthetic, Pool U) — target (want large) : {mmd_SU:.4f}".ljust(w) + "║",
+        "╠" + "═"*w + "╣",
+        "║" + "  Success criterion:".ljust(w) + "║",
+        "║" + f"  MMD²(Syn,L) < MMD²(U,L)   → {'YES' if ok_SL else 'NO'}".ljust(w) + "║",
+        "║" + f"  MMD²(Syn,U) > MMD²(Syn,L) → {'YES' if ok_SU else 'NO'}".ljust(w) + "║",
+        "╚" + "═"*w + "╝",
+    ]
+    for ln in lines:
+        print(ln)
+
+    txt_path = os.path.join(OUTPUT_DIR, "step1_mmd_validation.txt")
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"\n  Saved → {txt_path}")
+    return {"mmd_UL": mmd_UL, "mmd_SL": mmd_SL, "mmd_SU": mmd_SU}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PART 6 — DOWNSTREAM EVALUATION
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _metrics(Y_real, y_pred):
+    acc = accuracy_score(Y_real, y_pred)
+    cm  = confusion_matrix(Y_real, y_pred, labels=[0, 1])
     tn = fp = fn = tp = 0
     if cm.shape == (2, 2):
         tn, fp, fn, tp = cm.ravel()
     sens = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
     spec = tn / (tn + fp) if (tn + fp) > 0 else float("nan")
-
-    print(f"  {label:<45s}  acc={acc:.3f}  sens={sens:.3f}  spec={spec:.3f}")
-    return {"condition": label, "accuracy": acc, "sensitivity": sens,
-            "specificity": spec}
+    return float(acc), float(sens), float(spec)
 
 
-def evaluate(X_L, Y_L, syn_df_main, model, X_U_norm, alphas_bar, mu, sigma):
+def evaluate(X_real, Y_real, syn_df):
+    """
+    LOO experiments A, B (classical aug), C (skipped), D1/D2/D3 (diffusion aug).
+
+    X_real : (N, 4) engineered features from Pool L in raw signal units
+    Y_real : (N,) int labels
+    syn_df : DataFrame with FEAT_COLS + 'class_label'
+    """
     print("\n" + "=" * 65)
     print("PART 6 — Downstream evaluation (LOO logistic regression)")
     print("=" * 65)
 
-    # Real features: mean of each channel over window time axis
-    X_real = X_L.mean(axis=1).astype(np.float64)   # (N_L, 4)
-    Y_real = Y_L.astype(int)
+    loo    = LeaveOneOut()
+    rng    = np.random.default_rng(42)
+    N      = len(X_real)
+    clf_kw = dict(max_iter=1000, C=1.0, random_state=42, solver="lbfgs")
 
-    feat_cols = ["ch610_mean", "ch705_mean", "ch810_mean", "ch940_mean"]
+    X_syn = syn_df[FEAT_COLS].values.astype(np.float64)
+    y_syn = syn_df["class_label"].values.astype(int)
 
-    # Condition A — real only
-    res_A = _loo_eval(X_real, Y_real, label="A — Real only (baseline)")
+    # ── A: Real only ──────────────────────────────────────────────────────────
+    y_pred = np.zeros(N, dtype=int)
+    for tr, te in loo.split(X_real):
+        clf = LogisticRegression(**clf_kw)
+        if len(np.unique(Y_real[tr])) < 2:
+            y_pred[te] = Y_real[tr[0]];  continue
+        clf.fit(X_real[tr], Y_real[tr])
+        y_pred[te] = clf.predict(X_real[te])
+    acc_A, sens_A, spec_A = _metrics(Y_real, y_pred)
+    print(f"  A — Real only (baseline)              "
+          f"acc={acc_A:.3f}  sens={sens_A:.3f}  spec={spec_A:.3f}")
 
-    # Condition B — real + all synthetic
-    X_B = syn_df_main[feat_cols].values
-    y_B = syn_df_main["class_label"].values.astype(int)
-    res_B = _loo_eval(X_real, Y_real, X_B, y_B,
-                      label="B — Real + synthetic (all)")
+    # ── B: Classical Gaussian augmentation ───────────────────────────────────
+    y_pred = np.zeros(N, dtype=int)
+    for tr, te in loo.split(X_real):
+        Xtr, ytr = X_real[tr], Y_real[tr]
+        noise    = rng.standard_normal((len(Xtr) * 5, 4)) * _SIGMA_AUG
+        Xtr_all  = np.vstack([Xtr, np.tile(Xtr, (5, 1)) + noise])
+        ytr_all  = np.concatenate([ytr, np.tile(ytr, 5)])
+        clf = LogisticRegression(**clf_kw)
+        if len(np.unique(ytr_all)) < 2:
+            y_pred[te] = ytr[0];  continue
+        clf.fit(Xtr_all, ytr_all)
+        y_pred[te] = clf.predict(X_real[te])
+    acc_B, sens_B, spec_B = _metrics(Y_real, y_pred)
+    print(f"  B — Classical augmentation (5×Gauss)  "
+          f"acc={acc_B:.3f}  sens={sens_B:.3f}  spec={spec_B:.3f}")
 
-    # Condition C — real + preservation-filtered synthetic (score < 0.3)
-    mask_C = syn_df_main["preservation_score"] < PRESERVE_THRESH_HARD
-    X_C = syn_df_main.loc[mask_C, feat_cols].values
-    y_C = syn_df_main.loc[mask_C, "class_label"].values.astype(int)
-    res_C = _loo_eval(X_real, Y_real, X_C, y_C,
-                      label=f"C — Real + synthetic (pres < {PRESERVE_THRESH_HARD})")
+    print("  C — Skipped — reserved for future work on direct domain adaptation.")
 
-    # Condition D — real + synthetic regenerated with higher guidance (w=2.0)
-    print(f"\n  Regenerating with guidance_w={GUIDANCE_W_D} for Condition D …")
-    syn_df_D = generate_synthetic(model, X_U_norm, alphas_bar, mu, sigma,
-                                  guidance_w=GUIDANCE_W_D)
-    X_D = syn_df_D[feat_cols].values
-    y_D = syn_df_D["class_label"].values.astype(int)
-    res_D = _loo_eval(X_real, Y_real, X_D, y_D,
-                      label=f"D — Real + synthetic (guidance w={GUIDANCE_W_D})")
+    # ── D1 / D2 / D3: Diffusion augmentation ─────────────────────────────────
+    d_rows = []
+    for label, cap in [("D1 (2×=96 syn)",  96),
+                       ("D2 (3×=144 syn)", 144),
+                       ("D3 (all syn)",    len(X_syn))]:
+        y_pred = np.zeros(N, dtype=int)
+        for tr, te in loo.split(X_real):
+            Xtr, ytr = X_real[tr], Y_real[tr]
+            n_pick   = min(cap, len(X_syn))
+            idx      = rng.choice(len(X_syn), n_pick, replace=False)
+            Xtr_all  = np.vstack([Xtr, X_syn[idx]])
+            ytr_all  = np.concatenate([ytr, y_syn[idx]])
+            clf = LogisticRegression(**clf_kw)
+            if len(np.unique(ytr_all)) < 2:
+                y_pred[te] = ytr[0];  continue
+            clf.fit(Xtr_all, ytr_all)
+            y_pred[te] = clf.predict(X_real[te])
+        acc, sens, spec = _metrics(Y_real, y_pred)
+        d_rows.append((label, acc, sens, spec))
+        print(f"  {label:<38s}  acc={acc:.3f}  sens={sens:.3f}  spec={spec:.3f}")
 
-    results = pd.DataFrame([res_A, res_B, res_C, res_D])
-    csv_path = os.path.join(OUTPUT_DIR, "step1_ablation_results.csv")
-    results.to_csv(csv_path, index=False)
-    print(f"\n  Saved → {csv_path}")
+    # ── Build results DataFrame ───────────────────────────────────────────────
+    rows = [
+        {"experiment": "A — Real only (baseline)",   "accuracy": acc_A, "sensitivity": sens_A, "specificity": spec_A},
+        {"experiment": "B — Classical augmentation", "accuracy": acc_B, "sensitivity": sens_B, "specificity": spec_B},
+        {"experiment": "C — Skipped",                "accuracy": float("nan"), "sensitivity": float("nan"), "specificity": float("nan")},
+    ]
+    for lbl, acc, sens, spec in d_rows:
+        rows.append({"experiment": f"D {lbl}", "accuracy": acc,
+                     "sensitivity": sens, "specificity": spec})
 
-    # Bar chart
-    fig, ax = plt.subplots(figsize=(11, 6))
-    conds   = ["A", "B", "C", "D"]
-    metrics = {"Accuracy": "accuracy", "Sensitivity": "sensitivity",
-               "Specificity": "specificity"}
-    x    = np.arange(len(conds))
-    bw   = 0.25
-    cols = ["steelblue", "darkorange", "green"]
+    results_df = pd.DataFrame(rows)
+    results_df.to_csv(os.path.join(OUTPUT_DIR, "step1_results.csv"), index=False)
+    print(f"\n  Saved → {os.path.join(OUTPUT_DIR, 'step1_results.csv')}")
 
-    for j, (name, col_key) in enumerate(metrics.items()):
-        vals = [r[col_key] for r in [res_A, res_B, res_C, res_D]]
-        # Replace NaN with 0 for plotting
-        vals = [v if not math.isnan(v) else 0.0 for v in vals]
-        ax.bar(x + j * bw, vals, bw, label=name, color=cols[j], alpha=0.85)
+    # ── Formatted table ───────────────────────────────────────────────────────
+    W_ = 34
+    print("\n╔" + "═"*W_ + "╦" + "═"*9 + "╦" + "═"*10 + "╦" + "═"*9 + "╗")
+    print("║" + "  DOWNSTREAM CLASSIFICATION RESULTS".center(W_)
+          + "║" + " LOO Acc ".center(9) + "║" + " Sens(C1) ".center(10)
+          + "║" + " Spec(C0)".center(9) + "║")
+    print("╠" + "═"*W_ + "╬" + "═"*9 + "╬" + "═"*10 + "╬" + "═"*9 + "╣")
+    for r in rows:
+        a  = f"{r['accuracy']:.3f}"    if not math.isnan(r['accuracy'])    else "  —  "
+        s1 = f"{r['sensitivity']:.3f}" if not math.isnan(r['sensitivity']) else "   —  "
+        s0 = f"{r['specificity']:.3f}" if not math.isnan(r['specificity']) else "  —  "
+        print("║" + f"  {r['experiment']}".ljust(W_)
+              + "║" + a.center(9) + "║" + s1.center(10) + "║" + s0.center(9) + "║")
+    print("╚" + "═"*W_ + "╩" + "═"*9 + "╩" + "═"*10 + "╩" + "═"*9 + "╝")
 
-    ax.set_xticks(x + bw)
-    ax.set_xticklabels([
-        "A\n(Real only)",
-        "B\n(+All syn)",
-        f"C\n(+Pres<{PRESERVE_THRESH_HARD})",
-        f"D\n(+w={GUIDANCE_W_D})"
-    ])
-    ax.set_ylim(0, 1.05)
-    ax.set_ylabel("Score")
-    ax.set_title("Step 1 — Ablation: Synthetic Augmentation Effect on LOO Accuracy")
-    ax.legend()
-    plt.tight_layout()
-    fig.savefig(os.path.join(OUTPUT_DIR, "figure2b_ablation_accuracy.png"), dpi=150)
-    plt.close(fig)
-    print(f"  Saved → {os.path.join(OUTPUT_DIR, 'figure2b_ablation_accuracy.png')}")
-
-    return results
+    return results_df
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# PART 7 — VISUALIZATION
+# PART 7 — VISUALIZATIONS
 # ═════════════════════════════════════════════════════════════════════════════
 
-def visualize(X_L, Y_L, X_U, syn_df):
+def visualize(X_L, Y_L, X_U, syn_df, mmd_res):
     print("\n" + "=" * 65)
     print("PART 7 — Visualization")
     print("=" * 65)
-    feat_cols = ["ch610_mean", "ch705_mean", "ch810_mean", "ch940_mean"]
 
-    # ── Figure 2c: PCA of real vs synthetic ───────────────────────────────────
-    X_L_feat  = X_L.mean(axis=1)                         # (N_L, 4)
-    X_U_feat  = X_U.mean(axis=1)                         # (N_U, 4)
-    X_syn     = syn_df[feat_cols].values                 # (N_syn, 4)
-    syn_label = syn_df["class_label"].values
+    # ── Figure 2c: PCA in 4-feature space ─────────────────────────────────────
+    X_L_feat  = np.stack([extract_features(X_L[i]) for i in range(len(X_L))])
+    X_U_feat  = np.stack([extract_features(X_U[i]) for i in range(len(X_U))])
+    X_syn_f   = syn_df[FEAT_COLS].values
+    syn_lbl   = syn_df["class_label"].values
 
-    all_feat  = np.vstack([X_L_feat, X_U_feat, X_syn]).astype(np.float64)
-    pca       = PCA(n_components=2, random_state=42)
-    all_pca   = pca.fit_transform(all_feat)
-    ev        = pca.explained_variance_ratio_ * 100
+    all_feat = np.vstack([X_L_feat, X_U_feat, X_syn_f]).astype(np.float64)
+    pca      = PCA(n_components=2, random_state=42)
+    proj     = pca.fit_transform(all_feat)
+    ev       = pca.explained_variance_ratio_ * 100
 
-    nL, nU = len(X_L_feat), len(X_U_feat)
-    L_pca  = all_pca[:nL]
-    U_pca  = all_pca[nL:nL + nU]
-    S_pca  = all_pca[nL + nU:]
+    nL, nU  = len(X_L_feat), len(X_U_feat)
+    L_p = proj[:nL];  U_p = proj[nL:nL+nU];  S_p = proj[nL+nU:]
+    m0  = syn_lbl == 0;  m1 = syn_lbl == 1
 
     fig, ax = plt.subplots(figsize=(10, 7))
-    ax.scatter(L_pca[:, 0], L_pca[:, 1], color="steelblue",
-               marker="o", alpha=0.7, s=60, label="Real Pool L (clean)", zorder=3)
-    ax.scatter(U_pca[:, 0], U_pca[:, 1], color="darkorange",
-               marker=".", alpha=0.4, s=30, label="Real Pool U (messy)", zorder=2)
-    mask0 = syn_label == 0
-    mask1 = syn_label == 1
-    ax.scatter(S_pca[mask0, 0], S_pca[mask0, 1], color="green",
-               marker="o", alpha=0.5, s=30, label="Synthetic class 0 (Stable)", zorder=4)
-    ax.scatter(S_pca[mask1, 0], S_pca[mask1, 1], color="red",
-               marker="o", alpha=0.5, s=30, label="Synthetic class 1 (Changing)", zorder=4)
+    ax.scatter(L_p[:,0], L_p[:,1], c="steelblue",  marker="o",
+               alpha=0.85, s=60,  label=f"Real Pool L (n={nL})", zorder=4)
+    ax.scatter(U_p[:,0], U_p[:,1], c="darkorange", marker=".",
+               alpha=0.35, s=25, label=f"Real Pool U (n={nU})", zorder=2)
+    ax.scatter(S_p[m0,0], S_p[m0,1], c="green", marker="^",
+               alpha=0.55, s=30, label=f"Synthetic class 0 (n={m0.sum()})", zorder=3)
+    ax.scatter(S_p[m1,0], S_p[m1,1], c="red",   marker="^",
+               alpha=0.55, s=30, label=f"Synthetic class 1 (n={m1.sum()})", zorder=3)
     ax.set_xlabel(f"PC1 ({ev[0]:.1f}% var)")
     ax.set_ylabel(f"PC2 ({ev[1]:.1f}% var)")
-    ax.set_title("Synthetic Samples vs Real Distributions")
+    ax.set_title("Feature Space: Real vs Synthetic Samples")
     ax.legend(fontsize=8)
     plt.tight_layout()
-    p2c = os.path.join(OUTPUT_DIR, "figure2c_synthetic_pca.png")
-    fig.savefig(p2c, dpi=150)
-    plt.close(fig)
+    p2c = os.path.join(OUTPUT_DIR, "figure2c_feature_pca.png")
+    fig.savefig(p2c, dpi=150);  plt.close(fig)
     print(f"  Saved → {p2c}")
 
-    # ── Figure 2d: Preservation score distribution ────────────────────────────
-    scores = syn_df["preservation_score"].values
-    fig, ax = plt.subplots(figsize=(9, 5))
-    ax.hist(scores, bins=40, color="steelblue", alpha=0.8, edgecolor="white")
-    ax.axvline(PRESERVE_THRESH_HARD, color="red",    linestyle="--", lw=1.8,
-               label=f"Hard threshold = {PRESERVE_THRESH_HARD}")
-    ax.axvline(PRESERVE_THRESH_SOFT, color="orange", linestyle="--", lw=1.8,
-               label=f"Soft threshold = {PRESERVE_THRESH_SOFT}")
-    pct_hard = 100.0 * (scores < PRESERVE_THRESH_HARD).mean()
-    pct_soft = 100.0 * (scores < PRESERVE_THRESH_SOFT).mean()
-    ax.set_xlabel("Preservation score  (‖gen_feat − orig_feat‖ / ‖orig_feat‖)")
-    ax.set_ylabel("Count")
-    ax.set_title(
-        f"Step 1 — Preservation Score Distribution  "
-        f"({pct_hard:.1f}% < {PRESERVE_THRESH_HARD},  "
-        f"{pct_soft:.1f}% < {PRESERVE_THRESH_SOFT})"
-    )
-    ax.legend()
+    # ── Figure 2d: MMD validation bar chart ───────────────────────────────────
+    mmd_lbls = ["MMD²(U,L)\nBaseline", "MMD²(Syn,L)\nTarget↓", "MMD²(Syn,U)\nTarget↑"]
+    mmd_vals = [mmd_res["mmd_UL"], mmd_res["mmd_SL"], mmd_res["mmd_SU"]]
+    clrs     = ["tomato", "mediumseagreen", "darkorange"]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    bars = ax.bar(mmd_lbls, mmd_vals, color=clrs, alpha=0.85, edgecolor="white")
+    ax.axhline(mmd_res["mmd_UL"], color="tomato", linestyle="--", lw=1.5,
+               label=f"Baseline {mmd_res['mmd_UL']:.4f}")
+    for bar, v in zip(bars, mmd_vals):
+        ax.text(bar.get_x() + bar.get_width()/2, v + max(mmd_vals)*0.01,
+                f"{v:.4f}", ha="center", va="bottom", fontsize=9)
+    ax.set_ylabel("MMD²")
+    ax.set_title("Generation Quality: MMD Validation")
+    ax.legend(fontsize=9)
     plt.tight_layout()
-    p2d = os.path.join(OUTPUT_DIR, "figure2d_preservation_scores.png")
-    fig.savefig(p2d, dpi=150)
-    plt.close(fig)
+    p2d = os.path.join(OUTPUT_DIR, "figure2d_mmd_validation.png")
+    fig.savefig(p2d, dpi=150);  plt.close(fig)
     print(f"  Saved → {p2d}")
+
+    # ── Figure 2b: Results bar chart ──────────────────────────────────────────
+    res_path = os.path.join(OUTPUT_DIR, "step1_results.csv")
+    if os.path.isfile(res_path):
+        res_df = pd.read_csv(res_path)
+        res_df = res_df[res_df["experiment"] != "C — Skipped"].copy()
+        exps   = res_df["experiment"].tolist()
+        x      = np.arange(len(exps))
+        bw     = 0.25
+        mcols  = ["steelblue", "darkorange", "mediumseagreen"]
+        met    = {"Accuracy": "accuracy", "Sensitivity": "sensitivity",
+                  "Specificity": "specificity"}
+
+        fig, ax = plt.subplots(figsize=(12, 6))
+        for j, (name, col) in enumerate(met.items()):
+            vals = [float(v) if not (isinstance(v, float) and math.isnan(v))
+                    else 0.0 for v in res_df[col]]
+            ax.bar(x + j*bw, vals, bw, label=name, color=mcols[j], alpha=0.85)
+        ax.axhline(0.5, color="red", linestyle="--", lw=1.5, label="Chance (0.5)")
+        ax.set_xticks(x + bw)
+        short = [e.split("—")[0].strip() for e in exps]
+        ax.set_xticklabels(short, rotation=15, ha="right", fontsize=8)
+        ax.set_ylim(0, 1.1)
+        ax.set_ylabel("Score")
+        ax.set_title("Downstream Classification: Real vs Augmented")
+        ax.legend(fontsize=9)
+        plt.tight_layout()
+        p2b = os.path.join(OUTPUT_DIR, "figure2b_results.png")
+        fig.savefig(p2b, dpi=150);  plt.close(fig)
+        print(f"  Saved → {p2b}")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -874,75 +1016,99 @@ def main():
     print("\n" + "╔" + "═" * 63 + "╗")
     print("║" + " STEP 1 — Semi-supervised Diffusion Model".center(63) + "║")
     print("╚" + "═" * 63 + "╝")
-    print(
-        "\nPlease ensure labels.csv exists in the project root with "
-        "columns:\n    filename, class_label  (0=Stable, 1=Changing)\n"
-    )
 
-    # ── Build noise schedule ──────────────────────────────────────────────────
-    alphas_bar = build_alphas_bar(T, S_COSINE)   # (T+1,) numpy float32
-    print(f"  Noise schedule: cosine  T={T}  s={S_COSINE}")
-    print(f"  alpha_bar[0]={alphas_bar[0]:.4f}  "
-          f"alpha_bar[{T_L_MAX}]={alphas_bar[T_L_MAX]:.4f}  "
-          f"alpha_bar[{T_U_MAX}]={alphas_bar[T_U_MAX]:.4f}  "
-          f"alpha_bar[{T}]={alphas_bar[T]:.4f}")
+    np.random.seed(42)
+    torch.manual_seed(42)
+
+    # ── Noise schedule ────────────────────────────────────────────────────────
+    alphas_bar = build_alphas_bar(T, S_COSINE)
+    print(f"\n  Noise schedule: cosine  T={T}  s={S_COSINE}")
+    print(f"  alpha_bar[{T_L_MAX}]={alphas_bar[T_L_MAX]:.4f}  "
+          f"alpha_bar[{T_U_MAX}]={alphas_bar[T_U_MAX]:.4f}")
 
     # ── Load data ─────────────────────────────────────────────────────────────
+    print("\nPlease ensure labels.csv exists with columns: filename, class_label\n")
     X_L, Y_L, X_U = load_all_data()
 
-    # ── Normalization (Pool L stats, applied to both pools) ───────────────────
+    # ── Normalization ─────────────────────────────────────────────────────────
     print("\n" + "=" * 65)
     print("PART 1b — Normalization")
     print("=" * 65)
-    mu, sigma = compute_normalization_stats(X_L)
 
     stats_path = os.path.join(OUTPUT_DIR, "normalization_stats.npz")
-    np.savez(stats_path, mu=mu, sigma=sigma,
-             channel_names=np.array(KEY_CHANNELS))
-    print(f"  Stats saved → {stats_path}")
+    if os.path.isfile(stats_path):
+        s = np.load(stats_path)
+        mu, sigma = s["mu"], s["sigma"]
+        print(f"  Loaded stats from {stats_path}")
+        for i, ch in enumerate(KEY_CHANNELS):
+            print(f"    {ch}: mu={mu[i]:.4f}  sigma={sigma[i]:.4f}")
+    else:
+        mu, sigma = compute_normalization_stats(X_L)
+        np.savez(stats_path, mu=mu, sigma=sigma,
+                 channel_names=np.array(KEY_CHANNELS))
+        print(f"  Stats saved → {stats_path}")
 
     X_L_norm = normalize(X_L, mu, sigma)
     X_U_norm = normalize(X_U, mu, sigma)
+    ch940_L  = X_L_norm[:, :, 3].ravel()
+    ch940_U  = X_U_norm[:, :, 3].ravel()
+    print(f"  Pool L normalized: ch940 mean={ch940_L.mean():.4f}  std={ch940_L.std():.4f}")
+    print(f"  Pool U normalized: ch940 mean={ch940_U.mean():.4f}  std={ch940_U.std():.4f}"
+          "  (shifted — expected)")
 
-    # Verify: Pool L ch940 should be ≈ mean=0, std=1
-    ch940_L = X_L_norm[:, :, 3].ravel()
-    ch940_U = X_U_norm[:, :, 3].ravel()
-    print(f"  Pool L normalized: ch940 mean={ch940_L.mean():.4f} "
-          f"std={ch940_L.std():.4f}")
-    print(f"  Pool U normalized: ch940 mean={ch940_U.mean():.4f} "
-          f"std={ch940_U.std():.4f}  "
-          f"(shifted — expected, domain gap preserved)")
+    # ── Model: load checkpoint or train ──────────────────────────────────────
+    best_path = os.path.join(OUTPUT_DIR, "diffusion_model_best.pt")
+    if os.path.isfile(best_path):
+        print(f"\n  Checkpoint found — skipping training.")
+        model = DiffusionUNet1D().to(DEVICE)
+        model.load_state_dict(torch.load(best_path, map_location=DEVICE))
+        model.eval()
+        print("  Model loaded from", best_path)
+    else:
+        print(f"\n  No checkpoint at {best_path} — training now.")
+        model = train(X_L_norm, Y_L, X_U_norm, alphas_bar)
 
-    # ── Train ─────────────────────────────────────────────────────────────────
-    model = train(X_L_norm, Y_L, X_U_norm, alphas_bar)
-
-    # ── Generate synthetic samples ────────────────────────────────────────────
+    # ── Part 5: Real feature extraction ──────────────────────────────────────
     print("\n" + "=" * 65)
-    print("PART 5 — DDIM inference + synthetic generation")
+    print("PART 5 — Feature extraction + DDIM generation")
     print("=" * 65)
 
-    syn_df = generate_synthetic(model, X_U_norm, alphas_bar, mu, sigma,
-                                guidance_w=GUIDANCE_W)
-    syn_path = os.path.join(OUTPUT_DIR, "synthetic_labeled.csv")
-    syn_df.to_csv(syn_path, index=False)
-    print(f"\n  Synthetic dataset saved → {syn_path}")
+    real_records = []
+    for i in range(len(X_L)):
+        feat = extract_features(X_L[i])
+        real_records.append({
+            FEAT_COLS[0]: float(feat[0]), FEAT_COLS[1]: float(feat[1]),
+            FEAT_COLS[2]: float(feat[2]), FEAT_COLS[3]: float(feat[3]),
+            "class_label": int(Y_L[i]),
+            "filename":    f"pool_l_window_{i:04d}",
+        })
+    real_df = pd.DataFrame(real_records)
+    real_path = os.path.join(OUTPUT_DIR, "real_labeled_features.csv")
+    real_df.to_csv(real_path, index=False)
+    print(f"  Real labeled features → {real_path}  ({len(real_df)} rows)")
 
-    # ── Downstream evaluation (raw X_L for feature extraction) ───────────────
-    ablation_df = evaluate(X_L, Y_L, syn_df, model, X_U_norm, alphas_bar,
-                           mu, sigma)
+    syn_df, syn_windows_raw = generate_synthetic(model, X_U, alphas_bar, mu, sigma)
+    syn_df.to_csv(os.path.join(OUTPUT_DIR, "synthetic_labeled.csv"), index=False)
+    print(f"  Synthetic dataset     → "
+          f"{os.path.join(OUTPUT_DIR, 'synthetic_labeled.csv')}  ({len(syn_df)} rows)")
 
-    # ── Visualization (raw X_L / X_U for feature extraction) ─────────────────
-    visualize(X_L, Y_L, X_U, syn_df)
+    # ── Part 5b: MMD validation ───────────────────────────────────────────────
+    mmd_res = mmd_validation(X_L, X_U, syn_windows_raw)
 
-    # ── Final summary ─────────────────────────────────────────────────────────
+    # ── Part 6: Downstream evaluation ────────────────────────────────────────
+    X_real = real_df[FEAT_COLS].values.astype(np.float64)
+    Y_real = real_df["class_label"].values.astype(int)
+    evaluate(X_real, Y_real, syn_df)
+
+    # ── Part 7: Visualization ─────────────────────────────────────────────────
+    visualize(X_L, Y_L, X_U, syn_df, mmd_res)
+
+    # ── Summary ───────────────────────────────────────────────────────────────
     print("\n" + "=" * 65)
-    print("STEP 1 COMPLETE SUMMARY")
+    print("STEP 1 COMPLETE")
     print("=" * 65)
     print(f"  Synthetic samples : {len(syn_df)}")
-    print(f"  Best model        : {os.path.join(OUTPUT_DIR, 'diffusion_model_best.pt')}")
-    print(f"  Final model       : {os.path.join(OUTPUT_DIR, 'diffusion_model_final.pt')}")
-    print(f"\n  Ablation results:")
-    print(ablation_df.to_string(index=False, float_format="{:.3f}".format))
+    print(f"  Best model        : {best_path}")
     print(f"\n  Output files in {OUTPUT_DIR}/:")
     for f in sorted(os.listdir(OUTPUT_DIR)):
         print(f"    {f}")
