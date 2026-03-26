@@ -1,0 +1,20 @@
+# Data pools — raw recordings, not tracked
+pool_L/
+pool_U/
+
+# All output directories
+outputs/
+outputs1/
+outputs2/
+outputs_raw/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
