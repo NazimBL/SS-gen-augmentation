@@ -58,7 +58,7 @@ T_U_MAX      = 575
 S_COSINE     = 0.008
 
 BATCH_SIZE    = 16
-N_EPOCHS      = 500
+N_EPOCHS      = 1000
 LR            = 1e-4
 CFG_DROPOUT   = 0.15
 LABELED_FRAC  = 0.4
@@ -253,6 +253,43 @@ def load_all_data():
     return X_L, Y_L, X_U
 
 
+def compute_normalization_stats(X_L):
+    """
+    Compute per-channel mean and std from Pool L only.
+
+    Parameters
+    ----------
+    X_L : (N_L, W, 4) float64
+
+    Returns
+    -------
+    mu    : (4,) float64  — per-channel mean
+    sigma : (4,) float64  — per-channel std
+    """
+    # Flatten to (N_L*W, 4) then compute stats per column
+    flat  = X_L.reshape(-1, N_CH)         # (N_L*W, 4)
+    mu    = flat.mean(axis=0)             # (4,)
+    sigma = flat.std(axis=0) + 1e-8       # (4,)  guard div-by-zero
+
+    print("\n  Normalization statistics (Pool L only):")
+    for i, ch in enumerate(KEY_CHANNELS):
+        print(f"    {ch}: mu={mu[i]:.4f}  sigma={sigma[i]:.4f}")
+
+    return mu.astype(np.float64), sigma.astype(np.float64)
+
+
+def normalize(X, mu, sigma):
+    """(N, W, 4) → (N, W, 4) normalized."""
+    return ((X - mu[None, None, :]) / sigma[None, None, :]).astype(np.float32)
+
+
+def denormalize(X_norm, mu, sigma):
+    """(N, W, 4) or (W, 4) normalized → original units."""
+    if X_norm.ndim == 2:
+        return (X_norm * sigma[None, :] + mu[None, :]).astype(np.float32)
+    return (X_norm * sigma[None, None, :] + mu[None, None, :]).astype(np.float32)
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # PART 2 — NOISE SCHEDULE
 # ═════════════════════════════════════════════════════════════════════════════
@@ -414,6 +451,8 @@ def train(X_L, Y_L, X_U, alphas_bar):
     print(f"  Model parameters : {n_params:,}")
 
     optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=N_EPOCHS, eta_min=1e-6)
     rng       = np.random.default_rng(42)
 
     N_L, N_U   = len(X_L), len(X_U)
@@ -490,11 +529,18 @@ def train(X_L, Y_L, X_U, alphas_bar):
             best_loss = ep_loss
             torch.save(model.state_dict(), best_path)
 
+        scheduler.step()
+
         if epoch % 50 == 0 or epoch == 1:
             print(f"  Epoch {epoch:4d}/{N_EPOCHS}  "
                   f"loss={ep_loss:.4f}  "
                   f"L_loss={ep_L:.4f}  "
-                  f"U_loss={ep_U:.4f}")
+                  f"U_loss={ep_U:.4f}  "
+                  f"lr={scheduler.get_last_lr()[0]:.2e}")
+
+        if epoch == 50 and loss_history[-1] >= loss_history[0] * 0.99:
+            print("  WARNING: Loss not decreasing. "
+                  "Check normalization and architecture.")
 
     torch.save(model.state_dict(), final_path)
     print(f"\n  Best model  → {best_path}  (loss={best_loss:.4f})")
@@ -565,9 +611,12 @@ def ddim_sample(model, x_start, t_start, class_token, alphas_bar,
     return x.squeeze(0).cpu().numpy()   # (4, 80) float32
 
 
-def generate_synthetic(model, X_U, alphas_bar, guidance_w=GUIDANCE_W):
+def generate_synthetic(model, X_U_norm, alphas_bar, mu, sigma,
+                       guidance_w=GUIDANCE_W):
     """
-    For each Pool U window, generate one synthetic sample per class (0 and 1).
+    For each Pool U window (normalized), generate one synthetic sample per
+    class (0 and 1). Outputs are denormalized before computing features and
+    preservation scores so that all values are in original signal units.
 
     Returns a DataFrame with columns:
         ch610_mean, ch705_mean, ch810_mean, ch940_mean,
@@ -578,23 +627,27 @@ def generate_synthetic(model, X_U, alphas_bar, guidance_w=GUIDANCE_W):
     flagged    = 0
     rng_gen    = np.random.default_rng(7)
 
-    for i, x_u in enumerate(X_U):
-        # x_u: (80, 4) float64 → noise to T_U_MAX
-        x_u_f32 = x_u.astype(np.float32)
+    for i, x_u_norm in enumerate(X_U_norm):
+        # x_u_norm: (80, 4) float32 — already normalized
         a_start  = float(alphas_bar[T_U_MAX])
-        eps_init = rng_gen.standard_normal(x_u_f32.shape).astype(np.float32)
-        x_noised = (math.sqrt(a_start) * x_u_f32
+        eps_init = rng_gen.standard_normal(x_u_norm.shape).astype(np.float32)
+        x_noised = (math.sqrt(a_start) * x_u_norm
                     + math.sqrt(1.0 - a_start) * eps_init)   # (80, 4)
 
         # (4, 80) tensor for model
         x_t_torch = torch.tensor(x_noised.T, dtype=torch.float32)
-        orig_feat  = x_u_f32.mean(axis=0)   # (4,) mean over time per channel
+
+        # Denormalize the Pool U window → raw units for preservation reference
+        x_u_raw   = x_u_norm * sigma[None, :] + mu[None, :]  # (80, 4)
+        orig_feat  = x_u_raw.mean(axis=0)   # (4,) in raw signal units
 
         for c in [0, 1]:
-            x_gen = ddim_sample(model, x_t_torch, T_U_MAX, c,
-                                 alphas_bar, guidance_w=guidance_w)  # (4, 80)
-            x_gen_T  = x_gen.T                          # (80, 4)
-            gen_feat = x_gen_T.mean(axis=0)             # (4,)
+            x_gen_norm = ddim_sample(model, x_t_torch, T_U_MAX, c,
+                                     alphas_bar, guidance_w=guidance_w)  # (4,80)
+            # Denormalize: (4, 80) → (80, 4) → raw units
+            x_gen_T    = x_gen_norm.T                              # (80, 4)
+            x_gen_raw  = x_gen_T * sigma[None, :] + mu[None, :]   # (80, 4)
+            gen_feat   = x_gen_raw.mean(axis=0)                    # (4,) raw units
 
             norm_orig = np.linalg.norm(orig_feat) + 1e-8
             pres      = float(np.linalg.norm(gen_feat - orig_feat) / norm_orig)
@@ -666,7 +719,7 @@ def _loo_eval(X_real, Y_real, X_aug=None, y_aug=None, label=""):
             "specificity": spec}
 
 
-def evaluate(X_L, Y_L, syn_df_main, model, X_U, alphas_bar):
+def evaluate(X_L, Y_L, syn_df_main, model, X_U_norm, alphas_bar, mu, sigma):
     print("\n" + "=" * 65)
     print("PART 6 — Downstream evaluation (LOO logistic regression)")
     print("=" * 65)
@@ -695,7 +748,8 @@ def evaluate(X_L, Y_L, syn_df_main, model, X_U, alphas_bar):
 
     # Condition D — real + synthetic regenerated with higher guidance (w=2.0)
     print(f"\n  Regenerating with guidance_w={GUIDANCE_W_D} for Condition D …")
-    syn_df_D = generate_synthetic(model, X_U, alphas_bar, guidance_w=GUIDANCE_W_D)
+    syn_df_D = generate_synthetic(model, X_U_norm, alphas_bar, mu, sigma,
+                                  guidance_w=GUIDANCE_W_D)
     X_D = syn_df_D[feat_cols].values
     y_D = syn_df_D["class_label"].values.astype(int)
     res_D = _loo_eval(X_real, Y_real, X_D, y_D,
@@ -836,23 +890,48 @@ def main():
     # ── Load data ─────────────────────────────────────────────────────────────
     X_L, Y_L, X_U = load_all_data()
 
+    # ── Normalization (Pool L stats, applied to both pools) ───────────────────
+    print("\n" + "=" * 65)
+    print("PART 1b — Normalization")
+    print("=" * 65)
+    mu, sigma = compute_normalization_stats(X_L)
+
+    stats_path = os.path.join(OUTPUT_DIR, "normalization_stats.npz")
+    np.savez(stats_path, mu=mu, sigma=sigma,
+             channel_names=np.array(KEY_CHANNELS))
+    print(f"  Stats saved → {stats_path}")
+
+    X_L_norm = normalize(X_L, mu, sigma)
+    X_U_norm = normalize(X_U, mu, sigma)
+
+    # Verify: Pool L ch940 should be ≈ mean=0, std=1
+    ch940_L = X_L_norm[:, :, 3].ravel()
+    ch940_U = X_U_norm[:, :, 3].ravel()
+    print(f"  Pool L normalized: ch940 mean={ch940_L.mean():.4f} "
+          f"std={ch940_L.std():.4f}")
+    print(f"  Pool U normalized: ch940 mean={ch940_U.mean():.4f} "
+          f"std={ch940_U.std():.4f}  "
+          f"(shifted — expected, domain gap preserved)")
+
     # ── Train ─────────────────────────────────────────────────────────────────
-    model = train(X_L, Y_L, X_U, alphas_bar)
+    model = train(X_L_norm, Y_L, X_U_norm, alphas_bar)
 
     # ── Generate synthetic samples ────────────────────────────────────────────
     print("\n" + "=" * 65)
     print("PART 5 — DDIM inference + synthetic generation")
     print("=" * 65)
 
-    syn_df = generate_synthetic(model, X_U, alphas_bar, guidance_w=GUIDANCE_W)
+    syn_df = generate_synthetic(model, X_U_norm, alphas_bar, mu, sigma,
+                                guidance_w=GUIDANCE_W)
     syn_path = os.path.join(OUTPUT_DIR, "synthetic_labeled.csv")
     syn_df.to_csv(syn_path, index=False)
     print(f"\n  Synthetic dataset saved → {syn_path}")
 
-    # ── Downstream evaluation ─────────────────────────────────────────────────
-    ablation_df = evaluate(X_L, Y_L, syn_df, model, X_U, alphas_bar)
+    # ── Downstream evaluation (raw X_L for feature extraction) ───────────────
+    ablation_df = evaluate(X_L, Y_L, syn_df, model, X_U_norm, alphas_bar,
+                           mu, sigma)
 
-    # ── Visualization ─────────────────────────────────────────────────────────
+    # ── Visualization (raw X_L / X_U for feature extraction) ─────────────────
     visualize(X_L, Y_L, X_U, syn_df)
 
     # ── Final summary ─────────────────────────────────────────────────────────
