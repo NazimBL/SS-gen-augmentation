@@ -7,6 +7,11 @@ outputs/
 outputs1/
 outputs2/
 outputs_raw/
+outputs_direct_path_sched_multispace/
+outputs_meeting_space_ddpm/
+
+# Claude Code internal
+.claude/
 
 # Python
 __pycache__/
