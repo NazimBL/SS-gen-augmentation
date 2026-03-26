@@ -179,9 +179,13 @@ def load_all_data():
         if os.path.splitext(fname)[1].lower() not in (".csv", ".xlsx"):
             continue
         stem = os.path.splitext(fname)[0]
-        # try stem, full fname
-        label = lbl_map.get(fname) or lbl_map.get(stem)
-        if label is None:
+        # Use explicit key lookup — lbl_map.get() or-chaining is WRONG
+        # because class label 0 is falsy and would always fall through.
+        if fname in lbl_map:
+            label = lbl_map[fname]
+        elif stem in lbl_map:
+            label = lbl_map[stem]
+        else:
             warnings.warn(f"[Pool L] {fname}: not in labels.csv — skip")
             continue
         df = _read_pool_l_file(os.path.join(POOL_L_DIR, fname))
